@@ -1407,6 +1407,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     external_cache_store_start: Optional[int] = None
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
+    # Internal snapshot from the Python HTTP IME session, never from the body.
+    history_draft_tokens: tuple[int, ...] = ()
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)

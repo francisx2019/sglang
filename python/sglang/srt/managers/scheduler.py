@@ -3921,6 +3921,7 @@ class Scheduler(
                 filler_seed=recv_req.filler_seed,
             )
             req.tokenizer = self.tokenizer
+            req.history_draft_tokens = recv_req.history_draft_tokens
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(

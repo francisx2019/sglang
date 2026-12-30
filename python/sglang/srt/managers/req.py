@@ -408,6 +408,7 @@ class Req(ReqDllmMixin):
         self.session_id = session_id
         # Used by the session radix cache to reject registration after a close/reopen.
         self.session_generation: Optional[int] = None
+        self.history_draft_tokens: tuple[int, ...] = ()
         self.input_embeds = input_embeds
         self.positional_embed_overrides = positional_embed_overrides
         self.multi_item_delimiter_indices = multi_item_delimiter_indices
@@ -1307,6 +1308,22 @@ class Req(ReqDllmMixin):
                     return True
 
         return False
+
+    def get_stop_token_ids(self) -> frozenset[int]:
+        """Token-stop membership, mirroring ``_check_token_based_finish``.
+
+        HISTORY's draft selection needs the same stop set the finish check uses,
+        so a drafted token can never step over a stop token.
+        """
+        stop_token_ids = set(self.sampling_params.stop_token_ids or ())
+        if self.eos_token_ids:
+            stop_token_ids.update(self.eos_token_ids)
+        if self.tokenizer is not None:
+            if self.tokenizer.eos_token_id is not None:
+                stop_token_ids.add(self.tokenizer.eos_token_id)
+            if self.tokenizer.additional_stop_token_ids:
+                stop_token_ids.update(self.tokenizer.additional_stop_token_ids)
+        return frozenset(stop_token_ids)
 
     def _check_token_based_finish(self, new_accepted_tokens: List[int]) -> bool:
         if self.sampling_params.ignore_eos and self.ignored_stop_token_len is not None:

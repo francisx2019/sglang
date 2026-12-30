@@ -26,6 +26,7 @@ from sglang.srt.sampling.watermarking.redaction import (
     WATERMARK_SECRET_FIELD_NAMES,
     redact_watermark_secrets,
 )
+from sglang.srt.session.ime_history import KEYS_HEADER, SESSION_HEADER
 from sglang.srt.utils.log_utils import create_log_targets, log_json
 
 if TYPE_CHECKING:
@@ -37,7 +38,9 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_WHITELISTED_HEADERS = [ROUTING_KEY_HEADER]
 WHITELISTED_HEADERS = _DEFAULT_WHITELISTED_HEADERS + [
-    h.lower() for h in envs.SGLANG_LOG_REQUEST_HEADERS.get()
+    h.lower()
+    for h in envs.SGLANG_LOG_REQUEST_HEADERS.get()
+    if h.lower() not in {KEYS_HEADER, SESSION_HEADER}
 ]
 
 # OpenAI chat content-part type -> modality name in the logged summary.

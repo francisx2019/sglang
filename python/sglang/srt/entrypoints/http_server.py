@@ -228,6 +228,7 @@ from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.plugins import load_plugins
 from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
 from sglang.srt.server_args import PortArgs, ServerArgs
+from sglang.srt.session.ime_history import ImeHistoryError, read_ime_headers
 from sglang.srt.utils import (
     delete_directory,
     freeze_gc,
@@ -1005,6 +1006,22 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
     this directly, so the body is not decoded and checked a second time."""
     if envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get():
         apply_header_overrides(obj, request.headers)
+    manager = _global_state.tokenizer_manager
+    try:
+        ime_headers = read_ime_headers(request.headers) if request is not None else None
+        ime = (
+            manager.begin_ime_request(obj, ime_headers)
+            if ime_headers is not None
+            else None
+        )
+    except ImeHistoryError as e:
+        return _create_error_response(e)
+
+    def responses():
+        if ime is not None:
+            return manager.generate_request(obj, request, ime=ime)
+        return manager.generate_request(obj, request)
+
     if obj.stream:
 
         async def stream_results() -> AsyncIterator[bytes]:
@@ -1017,9 +1034,7 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
             # normalizes a copy leaves it unset, which reads as a batch.
             done_sent = False
             try:
-                async for out in _global_state.tokenizer_manager.generate_request(
-                    obj, request
-                ):
+                async for out in responses():
                     event = b"data: " + dumps_json(out) + b"\n\n"
                     if (
                         getattr(obj, "is_single", False)
@@ -1053,13 +1068,11 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
         return StreamingResponse(
             stream_results(),
             media_type="text/event-stream",
-            background=_global_state.tokenizer_manager.create_abort_task(obj),
+            background=manager.create_abort_task(obj),
         )
     else:
         try:
-            ret = await _global_state.tokenizer_manager.generate_request(
-                obj, request
-            ).__anext__()
+            ret = await responses().__anext__()
             return orjson_response(ret)
         except ValueError as e:
             logger.error(f"[http_server] Error: {e}")

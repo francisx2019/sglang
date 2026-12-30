@@ -89,9 +89,17 @@ class TritonGDNKernel(LinearAttnKernelBase):
     # The chunk kernel steps slots by the pool's stride(0) in int64.
     extend_honors_slot_pitch: bool = True
 
-    def __init__(self, *, round_beta_to_input_dtype: bool = False):
+    def __init__(
+        self,
+        *,
+        round_beta_to_input_dtype: bool = False,
+        round_verify_state_to_bf16: bool = False,
+    ):
         self._recurrent_kwargs = (
             {"round_beta_to_input_dtype": True} if round_beta_to_input_dtype else {}
+        )
+        self._verify_state_kwargs = (
+            {"round_state_to_bf16": True} if round_verify_state_to_bf16 else {}
         )
 
     def packed_decode(
@@ -357,5 +365,6 @@ class TritonGDNKernel(LinearAttnKernelBase):
             intermediate_state_indices=intermediate_state_indices,
             cache_steps=cache_steps,
             retrieve_parent_token=retrieve_parent_token,
+            **self._verify_state_kwargs,
             **tuple_args,
         )

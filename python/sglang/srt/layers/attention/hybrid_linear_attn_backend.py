@@ -76,6 +76,7 @@ _REPLAY_USE_PTX = torch.version.hip is None
 
 class MambaAttnBackendBase(AttentionBackend):
     supports_mis: bool = False
+    round_verify_state_to_bf16: bool = False
 
     @classmethod
     def validate_mis_support(cls, server_args) -> None:
@@ -1463,6 +1464,7 @@ def _recon_kernel(
     BK: tl.constexpr,
     NVB: tl.constexpr,
     USE_PTX: tl.constexpr,
+    ROUND_STATE_TO_BF16: tl.constexpr,
     s_l,
     s_slot,
     s_hv,
@@ -1534,6 +1536,10 @@ def _recon_kernel(
         # FMA on CUDA and creates 1-2 ULP drift. Mirror target verify exactly.
         updated = _decay_rank1_update(h, tl.exp(g), k[None, :], u[:, None], USE_PTX)
         h = tl.where(active, updated, h)
+        # HISTORY's packed decode stores SSM state in BF16; round each step so
+        # the replay matches the verify kernel's state bit-for-bit.
+        if ROUND_STATE_TO_BF16:
+            h = h.to(tl.bfloat16).to(tl.float32)
     tl.store(ssm_ptr + d_off, h.to(ssm_ptr.dtype.element_ty), mask=m)
 
 
@@ -1547,6 +1553,8 @@ def _reconstruct_ssm_from_tuples(
     step_indices,
     dest_indices=None,
     use_ptx: Optional[bool] = None,
+    *,
+    round_state_to_bf16: bool = False,
 ):
     """Replay h = exp(g) * h + k outer u from ``ssm_states[pool]`` through the
     accepted step and store it to ``ssm_states[dest]`` (``dest`` defaults to
@@ -1585,6 +1593,7 @@ def _reconstruct_ssm_from_tuples(
         BK,
         NVB,
         _REPLAY_USE_PTX if use_ptx is None else use_ptx,
+        round_state_to_bf16,
         *ssm_states.stride(),
         *u_cache.stride(),
         *k_cache.stride(),
@@ -2159,6 +2168,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 state_indices_tensor,
                 cache_indices_tensor,
                 last_correct_step_indices,
+                round_state_to_bf16=self.linear_attn_backend.round_verify_state_to_bf16,
             )
 
         assert (

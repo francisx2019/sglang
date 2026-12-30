@@ -545,9 +545,10 @@ def eagle_prepare_for_verify(
     batch.forward_mode = (
         ForwardMode.IDLE if batch.forward_mode.is_idle() else ForwardMode.TARGET_VERIFY
     )
+    algorithm = target_worker.model_runner.spec_algorithm
     capture_mode = (
         CaptureHiddenMode.NULL
-        if target_worker.model_runner.spec_algorithm.is_standalone()
+        if algorithm.is_standalone() or algorithm.is_history()
         else CaptureHiddenMode.FULL
     )
     verify_forward_batch = ForwardBatch.init_new(

@@ -1722,6 +1722,115 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         )
 
 
+def _handle_history(server_args: ServerArgs) -> None:
+    from sglang.srt.arg_groups.attention_hook import ssm_state_dtype
+    from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
+
+    cfg = resolving_view(server_args)
+    if not get_platform().is_sm90:
+        raise ValueError("HISTORY currently requires an NVIDIA Hopper (SM90) GPU.")
+    if (
+        cfg.host not in ("127.0.0.1", "::1")
+        or cfg.tokenizer_worker_num != 1
+        or cfg.use_ray
+        or envs.SGLANG_RUST_SERVER.get()
+    ):
+        raise ValueError(
+            "HISTORY requires a loopback Python HTTP server with one tokenizer."
+        )
+    if (
+        any(
+            size != 1
+            for size in (
+                cfg.tp_size,
+                cfg.dp_size,
+                cfg.pp_size,
+                cfg.attn_cp_size,
+                cfg.dcp_size,
+                cfg.ep_size,
+                cfg.nnodes,
+            )
+        )
+        or cfg.disaggregation_mode != "null"
+        or cfg.encoder_only
+        or cfg.language_only
+        or cfg.enable_lora
+        or cfg.enable_two_batch_overlap
+    ):
+        raise ValueError(
+            "HISTORY requires standalone single-GPU serving without LoRA or two-batch overlap."
+        )
+    model = model_config_of(server_args)
+    if model.hf_config.model_type not in (
+        "qwen3_5",
+        "qwen3_5_moe",
+    ) or cfg.model_impl not in ("auto", "sglang"):
+        raise ValueError("HISTORY currently supports the native Qwen3.5 family.")
+    if any(
+        backend not in ("fa3", "flashinfer", "triton")
+        for backend in attention_backends_of(cfg)
+    ):
+        raise ValueError("HISTORY requires fa3, flashinfer or triton attention.")
+    if (
+        (cfg.linear_attn_decode_backend or cfg.linear_attn_backend) != "triton"
+        or cfg.linear_attn_verify_backend not in (None, "triton")
+        or cfg.enable_linear_replayssm
+        or cfg.enable_linear_replayssm_spec
+        or ssm_state_dtype(server_args) not in ("bfloat16", "float32")
+    ):
+        raise ValueError(
+            "HISTORY requires Triton GDN decode and verify with BF16 or FP32 "
+            "states, without ReplaySSM."
+        )
+    if (
+        cfg.radix_cache_backend is not None
+        or cfg.enable_hierarchical_cache
+        or cfg.enable_lmcache
+        or cfg.enable_unified_cache_external_linker
+        or cfg.enable_streaming_session
+    ):
+        raise ValueError(
+            "HISTORY requires the built-in local prefix cache without streaming sessions."
+        )
+    if cfg.hybrid_cache_checkpoints_level != 2:
+        raise ValueError(
+            "HISTORY requires level 2 hybrid caching with prefill checkpoints only."
+        )
+    if (
+        cfg.speculative_draft_model_path is not None
+        or cfg.speculative_ngram_external_corpus_path is not None
+        or cfg.speculative_use_rejection_sampling
+        or cfg.speculative_adaptive
+        or envs.SGLANG_SIMULATE_ACC_LEN.get() > 0
+    ):
+        raise ValueError(
+            "HISTORY uses exact greedy verification without a draft model, corpus or simulated acceptance."
+        )
+    width = cfg.speculative_num_draft_tokens
+    if width is None:
+        width = 5
+    if (
+        not 2 <= width <= 9
+        or cfg.speculative_eagle_topk not in (None, 1)
+        or cfg.speculative_num_steps not in (None, width - 1)
+    ):
+        raise ValueError(
+            "HISTORY verify width must be 2 to 9 (root + drafts), with topk=1 and steps=width-1."
+        )
+    declare_resolution(
+        server_args,
+        "_handle_history",
+        speculative_num_draft_tokens=width,
+        speculative_num_steps=width - 1,
+        speculative_eagle_topk=1,
+        disable_overlap_schedule=True,
+        enable_mixed_chunk=False,
+        cuda_graph_config=with_phase(
+            cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+        ),
+    )
+
+
 def _handle_ngram(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if cfg.device not in ("cuda", "cpu", "xpu"):

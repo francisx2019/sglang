@@ -256,6 +256,13 @@ from sglang.srt.server_args import (
     ServerArgs,
     redact_server_args_secrets,
 )
+from sglang.srt.session.ime_history import (
+    ImeAdmission,
+    ImeHeaders,
+    ImeHistory,
+    ImeHistoryError,
+    ImeTurn,
+)
 from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
@@ -369,6 +376,7 @@ class ReqState:
     unsent_dp_rank: Optional[int] = None
     unsent_tokens: int = 0
     abort_sent: bool = False
+    ime_turn: ImeTurn | None = dataclasses.field(default=None, repr=False)
     # obj.input_ids was dropped after dispatch, so the request cannot be dumped.
     prompt_released: bool = False
     # Held at generate_request's pause gate; an abort_all leaves it to run
@@ -1099,6 +1107,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Session
         self.session_futures = {}  # session_id -> asyncio event
+        self.ime_history = ImeHistory()
 
         # Subprocess liveness watchdog — set by Engine or http_server after construction
         self._subprocess_watchdog = None
@@ -1324,11 +1333,67 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             for i in range(obj.batch_size)
         )
 
+    def begin_ime_request(
+        self, obj: GenerateReqInput, headers: ImeHeaders
+    ) -> ImeAdmission:
+        if get_spec().speculative_algorithm != "HISTORY":
+            raise ImeHistoryError(
+                "IME requests require --speculative-algorithm HISTORY."
+            )
+        single_prompt = (
+            isinstance(obj.text, str)
+            if obj.input_ids is None
+            else obj.text is None
+            and bool(obj.input_ids)
+            and isinstance(obj.input_ids[0], int)
+        )
+        params = obj.sampling_params
+        if (
+            not single_prompt
+            or obj.contains_mm_input()
+            or obj.input_embeds is not None
+            or obj.positional_embed_overrides is not None
+            or obj.session_params is not None
+            or obj.session_id is not None
+            or (
+                params is not None
+                and (not isinstance(params, dict) or params.get("n", 1) != 1)
+            )
+        ):
+            raise ImeHistoryError(
+                "IME requests require one independent text or token-ID prompt with n=1."
+            )
+        if obj.rid is not None:
+            raise ImeHistoryError("IME requests use server-assigned request IDs.")
+        cache_keys = (obj.cache_salt, obj.extra_key)
+        if any(
+            key is not None and (not isinstance(key, str) or len(key) > 256)
+            for key in cache_keys
+        ):
+            raise ImeHistoryError(
+                "IME cache namespaces must be strings of up to 256 characters."
+            )
+        admission, previous = self.ime_history.begin(
+            headers,
+            rid=uuid.uuid4().hex,
+            namespace=(self.config_value("weight_version"), *cache_keys),
+        )
+        obj.rid = admission.turn.rid
+        if previous is not None:
+            state = self.rid_to_state.get(previous.rid)
+            if state is not None and state.ime_turn is previous:
+                self.abort_request(previous.rid, exact_match=True)
+        return admission
+
     async def generate_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request] = None,
+        *,
+        ime: ImeAdmission | None = None,
     ):
+        if ime is not None:
+            self.ime_history.require_current(ime.turn)
         self.auto_create_handle_loop()
         if has_health_check_rid(obj.rid):
             # Before any state is created for the request.
@@ -1360,6 +1425,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             rid: self.rid_to_state[rid]
             for rid in ([obj.rid] if obj.is_single else obj.rid)
         }
+        if ime is not None:
+            request_states[ime.turn.rid].ime_turn = ime.turn
         for rid, state in request_states.items():
             if self.pending_aborts.consume(rid):
                 # Aborted before it registered: finished without dispatch.
@@ -1392,9 +1459,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Tokenize the request and send it to the scheduler
                 if obj.is_single:
                     tokenized_obj = await self._tokenize_one_request(obj)
-                    state = self.rid_to_state[obj.rid]
-                    if obj.return_prompt_token_ids:
-                        state.prompt_token_ids = list(tokenized_obj.input_ids)
+                    try:
+                        state = self.rid_to_state[obj.rid]
+                        if ime is not None:
+                            self.ime_history.require_current(ime.turn)
+                            weight_version = self.config_value("weight_version")
+                            if weight_version == ime.turn.namespace[0]:
+                                tokenized_obj.history_draft_tokens = ime.draft_tokens
+                        if obj.return_prompt_token_ids:
+                            state.prompt_token_ids = list(tokenized_obj.input_ids)
+                    except BaseException:
+                        self._cancel_cuda_ipc_features((tokenized_obj,))
+                        raise
                     await self._send_with_disconnect_monitor(
                         self._send_one_request(tokenized_obj), obj, request
                     )
@@ -1404,13 +1480,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     async for response in self._wait_one_response(
                         obj, request, state=state
                     ):
+                        if ime is not None:
+                            self.ime_history.require_current(ime.turn)
+                            response["meta_info"]["ime_request_seq"] = ime.turn.headers.seq
                         yield response
                 else:
                     async for response in self._handle_batch_request(
                         obj, request, request_states
                     ):
                         yield response
-        except BaseException:
+        except BaseException as exc:
             # _init_req_state created a rid_to_state entry per (sub-)request up
             # front. The normal remover is the scheduler-response path
             # (_handle_batch_output), so a failure *before* a request reaches the
@@ -1419,6 +1498,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # undelivered states, but abort dispatched requests for scheduler-side
             # cleanup.
             self._release_req_states_on_failure(request_states)
+            if ime is not None and isinstance(exc, ValueError):
+                self.ime_history.require_current(ime.turn)
             raise
         finally:
             for state in request_states.values():
@@ -4194,6 +4275,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     if pooled_hidden_states[i] is not None:
                         out_dict["pooled_hidden_state"] = pooled_hidden_states[i]
 
+            if state.ime_turn is not None:
+                finish_reason = meta_info["finish_reason"]
+                if finish_reason is None or finish_reason["type"] != "abort":
+                    self.ime_history.publish(state.ime_turn, state.output_ids)
+
             # Set first_token_time on the first output batch.
             # This is the single write point for first_token_time.
             first_output_time = None
@@ -4656,6 +4742,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         populate_spec_info(
             meta_info,
             num_draft_tokens=get_spec().speculative_num_draft_tokens,
+            proposals_from_cap=get_spec().speculative_algorithm == "HISTORY",
             completion_tokens=recv_obj.completion_tokens[i],
             verify_ct=recv_obj.spec_verify_ct[i],
             num_correct_drafts=recv_obj.spec_num_correct_drafts[i],

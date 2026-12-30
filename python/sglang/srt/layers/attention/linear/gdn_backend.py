@@ -76,6 +76,7 @@ from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.device import (
     is_gfx95_supported,
     is_pin_memory_available,
+    is_sm90_supported,
     is_sm100_supported,
 )
 from sglang.srt.utils.log_utils import rank0_log
@@ -362,10 +363,12 @@ class GDNKernelDispatcher:
         *,
         round_beta_to_input_dtype: bool = False,
         ssm_state_dtype: Optional[torch.dtype] = None,
+        round_verify_state_to_bf16: bool = False,
     ):
         """Build the resolved kernels, rejecting one this device cannot run."""
         triton_kernel = TritonGDNKernel(
-            round_beta_to_input_dtype=round_beta_to_input_dtype
+            round_beta_to_input_dtype=round_beta_to_input_dtype,
+            round_verify_state_to_bf16=round_verify_state_to_bf16,
         )
         self.tree_verify_kernel = triton_kernel
         xpu_kernel = None
@@ -714,7 +717,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
     prefill_graph_metadata: Optional[GDNPrefillGraphMetadata] = None
 
     def _create_kernel_dispatcher(self, backends):
-        self._round_beta_to_input_dtype = (
+        match_packed_decode = (
+            self._model_runner.spec_algorithm.is_history()
+            and is_sm90_supported()
+            and backends.decode.is_triton()
+            and backends.verify.is_triton()
+        )
+        self._round_beta_to_input_dtype = match_packed_decode or (
             not is_cpu()
             and not is_npu()
             and backends.decode.is_triton()
@@ -724,12 +733,22 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 False,
             )
         )
+        ssm_state_dtype = self.state_pool.mamba_cache.temporal.dtype
+        self.round_verify_state_to_bf16 = (
+            match_packed_decode and ssm_state_dtype == torch.bfloat16
+        )
+        verify_kwargs = (
+            {"round_verify_state_to_bf16": True}
+            if self.round_verify_state_to_bf16
+            else {}
+        )
         return GDNKernelDispatcher(
             backends.decode,
             backends.prefill,
             backends.verify,
             round_beta_to_input_dtype=self._round_beta_to_input_dtype,
-            ssm_state_dtype=self.state_pool.mamba_cache.temporal.dtype,
+            ssm_state_dtype=ssm_state_dtype,
+            **verify_kwargs,
         )
 
     def __init__(self, model_runner: ModelRunner):

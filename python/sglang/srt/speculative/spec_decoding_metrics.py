@@ -32,6 +32,7 @@ def populate_spec_info(
     num_block_accept_tokens: Optional[int],
     correct_drafts_histogram: Optional[List[int]],
     cap_lens_histogram: Optional[List[int]],
+    proposals_from_cap: bool = False,
 ) -> None:
     """Add a finished request's acceptance rate and length metrics, from its
     counters (None for a counter the scheduler did not send) and the
@@ -39,8 +40,13 @@ def populate_spec_info(
     step adds none."""
     if verify_ct <= 0:
         return
-    # Total number of proposed draft tokens per request.
-    num_proposed_drafts = verify_ct * (num_draft_tokens - 1)
+    # Total number of proposed draft tokens per request. HISTORY proposes from
+    # the capped history window, so its cap length is the proposal count.
+    num_proposed_drafts = (
+        (num_cap_tokens or 0)
+        if proposals_from_cap
+        else verify_ct * (num_draft_tokens - 1)
+    )
 
     # Calculate per-request acceptance rate and average acceptance length.
     if num_proposed_drafts > 0:

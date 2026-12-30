@@ -12,6 +12,9 @@ import unittest
 
 import torch
 
+from sglang.kernels.ops.attention.fla.fused_recurrent import (
+    fused_recurrent_gated_delta_rule_packed_decode,
+)
 from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
     fused_sigmoid_gating_delta_rule_update,
 )
@@ -28,6 +31,7 @@ from sglang.srt.mem_cache.memory_pool import (
     get_tensor_size_bytes,
     spec_intermediate_bytes_per_req,
 )
+from sglang.srt.utils.device import is_sm90_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -120,7 +124,7 @@ def _inputs(d, h, hv, seed, n=N):
     ]
 
 
-def _verify(pool, inputs, d, rows, sel=ALL_ROWS):
+def _verify(pool, inputs, d, rows, sel=ALL_ROWS, **recurrent_kwargs):
     """GDNAttnBackend.forward_extend's target-verify call, for every layer, on
     the verify rows ``sel``."""
     slots = torch.tensor([SLOTS[i] for i in sel], dtype=torch.int32, device=DEVICE)
@@ -145,12 +149,22 @@ def _verify(pool, inputs, d, rows, sel=ALL_ROWS):
                 u_states_buffer=lc.intermediate_ssm_u,
                 k_states_buffer=lc.intermediate_ssm_k,
                 g_states_buffer=lc.intermediate_ssm_g,
+                **recurrent_kwargs,
             )
         )
     return outs
 
 
-def _commit(pool, last, track_idx, track_steps, req_pool_indices=None, sel=ALL_ROWS):
+def _commit(
+    pool,
+    last,
+    track_idx,
+    track_steps,
+    req_pool_indices=None,
+    sel=ALL_ROWS,
+    *,
+    round_state_to_bf16=False,
+):
     """Drive the real commit hook with a minimal stand-in for the backend."""
     slots = torch.tensor([SLOTS[i] for i in sel], dtype=torch.int64, device=DEVICE)
     state_pool = types.SimpleNamespace(
@@ -165,6 +179,7 @@ def _commit(pool, last, track_idx, track_steps, req_pool_indices=None, sel=ALL_R
         state_pool=state_pool,
         token_to_kv_pool=types.SimpleNamespace(layer_router=layer_router),
         accept_count=None,
+        round_verify_state_to_bf16=round_state_to_bf16,
         verify_intermediate_state_indices=torch.arange(
             N + 1, dtype=torch.int32, device=DEVICE
         ),
@@ -299,6 +314,65 @@ class TestGdnLosslessVerify(CustomTestCase):
                     lossless.mamba_cache.intermediate_ssm_u.dtype, torch.float32
                 )
                 self._assert_identical(stock, lossless, outs_s, outs_l)
+
+    @unittest.skipUnless(is_sm90_supported(), "requires SM90 packed GDN decode")
+    def test_verify_and_commit_match_packed_decode(self):
+        for dtype in (torch.bfloat16, torch.float32):
+            for width in (5, 9):
+                with self.subTest(dtype=dtype, width=width):
+                    h, hv = HEADS[0]
+                    pool = _pool(True, width, h, hv, dtype)
+                    _fill([pool], seed=742)
+                    cache = pool.mamba_cache
+                    original = cache.temporal.clone()
+                    inputs = _inputs(width, h, hv, seed=743)
+                    rows = torch.arange(N, dtype=torch.int32, device=DEVICE)
+                    slots = torch.tensor(SLOTS, dtype=torch.int64, device=DEVICE)
+                    last, _, _ = _accept_pattern(width)
+                    round_state = dtype == torch.bfloat16
+                    got = _verify(
+                        pool,
+                        inputs,
+                        width,
+                        rows,
+                        round_beta_to_input_dtype=True,
+                        round_state_to_bf16=round_state,
+                    )
+                    self.assertTrue(torch.equal(cache.temporal, original))
+                    expected = original.clone()
+                    for layer_id, (x, verify_out) in enumerate(zip(inputs, got)):
+                        packed = torch.cat(
+                            [x[name].view(N, width, -1) for name in ("q", "k", "v")],
+                            dim=-1,
+                        )
+                        a, b = (x[name].view(N, width, hv) for name in ("a", "b"))
+                        serial = original[layer_id].clone()
+                        for step in range(width):
+                            out = torch.empty(
+                                (N, 1, hv, V), dtype=b.dtype, device=DEVICE
+                            )
+                            fused_recurrent_gated_delta_rule_packed_decode(
+                                mixed_qkv=packed[:, step],
+                                a=a[:, step],
+                                b=b[:, step],
+                                A_log=x["A_log"],
+                                dt_bias=x["dt_bias"],
+                                scale=K**-0.5,
+                                initial_state=serial,
+                                out=out,
+                                ssm_state_indices=slots,
+                                use_qk_l2norm_in_kernel=True,
+                            )
+                            self.assertTrue(
+                                torch.equal(
+                                    verify_out.view(N, width, hv, V)[:, step], out[:, 0]
+                                ),
+                                f"verify differs at step {step}",
+                            )
+                            finished = slots[last == step]
+                            expected[layer_id, finished] = serial[finished]
+                    _commit(pool, last, None, None, round_state_to_bf16=round_state)
+                    self.assertTrue(torch.equal(cache.temporal, expected))
 
     def test_pp_stable_request_rows(self):
         # SGLANG_ENABLE_PP_SPEC keys verify rows by req_pool_indices; the

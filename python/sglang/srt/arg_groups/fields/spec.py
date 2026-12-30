@@ -31,7 +31,11 @@ class Spec(msgspec.Struct):
     # -------------------------------------------------------------------------
     speculative_algorithm: A[
         Optional[str],
-        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO. Or any name registered via `SpeculativeAlgorithm.register`.",
+        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, "
+        "HISTORY, DFLASH, DSPARK, UNO. HISTORY uses same-session output for "
+        "greedy /generate requests carrying x-sgl-ime-session-id, x-sgl-ime-seq and "
+        "x-sgl-ime-keys; it requires Hopper with Triton GDN and reuses only prefill checkpoints. "
+        "Or any name registered via `SpeculativeAlgorithm.register`.",
     ] = None
     uno_lora_path: A[Optional[str], "Path to the UNO draft LoRA checkpoint."] = None
     speculative_draft_model_path: A[
