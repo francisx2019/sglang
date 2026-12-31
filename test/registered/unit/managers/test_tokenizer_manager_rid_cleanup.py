@@ -2581,6 +2581,34 @@ class TestPendingAbortReplay(CustomTestCase):
 
 
 class TestSingleTokenizerPendingAbort(CustomTestCase):
+    def test_history_supersedes_only_the_previous_turn(self):
+        from uuid import uuid4
+
+        from sglang.srt.session.ime_history import ImeHeaders, ImeHistory
+
+        tm = _make_tokenizer_manager(self)
+        tm.ime_history = ImeHistory()
+        tm._dispatch_to_scheduler = Mock()
+        session = uuid4()
+        with get_context().override_server_args(speculative_algorithm="HISTORY"):
+            first = tm.begin_ime_request(
+                GenerateReqInput(text="ni"), ImeHeaders(session, 1, "ni")
+            )
+            rid = first.turn.rid
+            state = tm.rid_to_state[rid] = _make_req_state(rid)
+            state.ime_turn = first.turn
+            tm.ime_history.publish(first.turn, [11, 12])
+            second = tm.begin_ime_request(
+                GenerateReqInput(text="nih"), ImeHeaders(session, 2, "nih")
+            )
+
+        self.assertEqual(second.draft_tokens, (11, 12))
+        tm._dispatch_to_scheduler.assert_called_once()
+        abort = tm._dispatch_to_scheduler.call_args.args[0]
+        self.assertTrue(abort.matches(rid))
+        self.assertFalse(abort.matches(rid + "-other"))
+        self.assertTrue(AbortReq(rid=rid).matches(rid + "-other"))
+
     @staticmethod
     async def _drive_generate(tm, rid):
         obj = GenerateReqInput(text="prompt", rid=rid, sampling_params={})

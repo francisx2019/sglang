@@ -2137,6 +2137,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 ]
             )
             ssm_states = mamba_caches.temporal
+            round_state = self.linear_attn_backend.round_verify_state_to_bf16
             if mamba_track_indices is not None:
                 assert mamba_steps_to_track is not None
                 # ORDER MATTERS. Both replays start from ssm_states[slot], the
@@ -2159,6 +2160,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                     cache_indices_tensor,
                     mamba_steps_to_track,
                     dest_indices=mamba_track_indices,
+                    round_state_to_bf16=round_state,
                 )
             _reconstruct_ssm_from_tuples(
                 ssm_states,
@@ -2168,7 +2170,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 state_indices_tensor,
                 cache_indices_tensor,
                 last_correct_step_indices,
-                round_state_to_bf16=self.linear_attn_backend.round_verify_state_to_bf16,
+                round_state_to_bf16=round_state,
             )
 
         assert (

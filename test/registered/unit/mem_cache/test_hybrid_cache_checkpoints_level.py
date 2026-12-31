@@ -573,6 +573,25 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
                 states = _spec_request_states(2, strategy, True, 11, (4, 4, 1), 0)
                 self.assertEqual(states, [(16, 16)])
 
+    def test_history_keeps_only_the_prompt_across_a_decode_boundary(self):
+        # The cache fixture creates dummy server args during construction.
+        with patch(
+            "sglang.srt.mem_cache.unified_cache.components.mamba.get_spec",
+            return_value=SimpleNamespace(speculative_algorithm="HISTORY"),
+        ):
+            req = _SpecRequest(2, "extra_buffer", False, 11)
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer",
+            mamba_track_interval=SPEC_GRID,
+            _mamba_cache_chunk_size=SPEC_PAGE,
+            speculative_algorithm="HISTORY",
+            speculative_num_draft_tokens=SPEC_DRAFT,
+            disable_overlap_schedule=True,
+            hybrid_cache_checkpoints_level=2,
+        ):
+            req.run((4, 4, 1), 0)
+        self.assertEqual(req.tree_states(), [(8, 8)])
+
     def test_level3_finish_adds_the_latest_decode_state(self):
         # The prefill donated the prompt's state at 8; the finish adds the state the
         # second verify tracked at 16 and keeps both on the path.

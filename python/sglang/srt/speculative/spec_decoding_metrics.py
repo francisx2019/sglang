@@ -40,18 +40,27 @@ def populate_spec_info(
     step adds none."""
     if verify_ct <= 0:
         return
-    # Total number of proposed draft tokens per request. HISTORY proposes from
-    # the capped history window, so its cap length is the proposal count.
-    num_proposed_drafts = (
-        (num_cap_tokens or 0)
-        if proposals_from_cap
-        else verify_ct * (num_draft_tokens - 1)
-    )
+    draft_verify_ct = verify_ct
+    if proposals_from_cap:
+        # HISTORY uses cap=0 for target-only rows. The release scheduler counts
+        # those rows in both zero bins; exclude them from draft statistics only.
+        num_proposed_drafts = num_cap_tokens or 0
+        target_only_ct = cap_lens_histogram[0] if cap_lens_histogram else 0
+        if target_only_ct:
+            meta_info["spec_target_only_ct"] = target_only_ct
+            draft_verify_ct -= target_only_ct
+            cap_lens_histogram = [0, *cap_lens_histogram[1:]]
+            if correct_drafts_histogram:
+                correct_drafts_histogram = correct_drafts_histogram.copy()
+                correct_drafts_histogram[0] -= target_only_ct
+    else:
+        num_proposed_drafts = verify_ct * (num_draft_tokens - 1)
 
     # Calculate per-request acceptance rate and average acceptance length.
     if num_proposed_drafts > 0:
         # accept_rate: num_correct_drafts / num_proposed_drafts (strict count, no bonus).
         meta_info["spec_accept_rate"] = num_correct_drafts / num_proposed_drafts
+    if num_proposed_drafts > 0 or proposals_from_cap:
         # accept_length: completion_tokens / verify_ct (includes bonus token).
         meta_info["spec_accept_length"] = completion_tokens / verify_ct
 
@@ -59,10 +68,14 @@ def populate_spec_info(
         meta_info["spec_num_proposed_drafts"] = num_proposed_drafts
         meta_info["spec_verify_ct"] = verify_ct
 
+        if draft_verify_ct <= 0:
+            return
         if num_cap_tokens is not None and num_cap_tokens > 0:
-            meta_info["spec_cap_length"] = num_cap_tokens / verify_ct
+            meta_info["spec_cap_length"] = num_cap_tokens / draft_verify_ct
         if ragged_verify_cap_accept() and num_block_accept_tokens is not None:
-            meta_info["spec_block_accept_length"] = num_block_accept_tokens / verify_ct
+            meta_info["spec_block_accept_length"] = (
+                num_block_accept_tokens / draft_verify_ct
+            )
 
     # Acceptance histogram: tracks how many decoding steps accepted a certain number of draft tokens.
     if correct_drafts_histogram:

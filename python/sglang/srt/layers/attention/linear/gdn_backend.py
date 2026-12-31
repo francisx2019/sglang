@@ -718,10 +718,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
     def _create_kernel_dispatcher(self, backends):
         match_packed_decode = (
-            self._model_runner.spec_algorithm.is_history()
-            and is_sm90_supported()
+            backends.verify is not None
             and backends.decode.is_triton()
             and backends.verify.is_triton()
+            and self._model_runner.spec_algorithm.is_history()
+            and is_sm90_supported()
         )
         self._round_beta_to_input_dtype = match_packed_decode or (
             not is_cpu()
@@ -737,18 +738,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self.round_verify_state_to_bf16 = (
             match_packed_decode and ssm_state_dtype == torch.bfloat16
         )
-        verify_kwargs = (
-            {"round_verify_state_to_bf16": True}
-            if self.round_verify_state_to_bf16
-            else {}
-        )
         return GDNKernelDispatcher(
             backends.decode,
             backends.prefill,
             backends.verify,
             round_beta_to_input_dtype=self._round_beta_to_input_dtype,
             ssm_state_dtype=ssm_state_dtype,
-            **verify_kwargs,
+            round_verify_state_to_bf16=self.round_verify_state_to_bf16,
         )
 
     def __init__(self, model_runner: ModelRunner):

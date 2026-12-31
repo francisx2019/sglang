@@ -50,7 +50,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BaseEvictionResult,
 )
-from sglang.srt.runtime_context import get_disagg, get_exec
+from sglang.srt.runtime_context import get_disagg, get_exec, get_spec
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -79,6 +79,7 @@ class MambaComponent(TreeComponent):
     family = TREE_STATE
     # Subclasses that skip this __init__ (MLX auxiliary state) keep the LRU walk.
     state_cost: Optional[StateCostStrategy] = None
+    prompt_only: bool = False
 
     def __init__(
         self, cache: UnifiedRadixCache, params: CacheInitParams, slot: TreeSlot
@@ -103,6 +104,7 @@ class MambaComponent(TreeComponent):
         )
         self.mamba_max_states_per_path = get_exec().mamba.mamba_path_state_cap
         self.checkpoints_level = get_exec().mamba.hybrid_cache_checkpoints_level
+        self.prompt_only = get_spec().speculative_algorithm == "HISTORY"
         # --radix-eviction-policy state_cost: None keeps the LRU walk.
         self.state_cost = (
             StateCostStrategy(**(params.eviction_policy_config or {}))
@@ -991,10 +993,12 @@ class MambaComponent(TreeComponent):
         self, req: Req, token_ids_len: int, checkpoint_len: int
     ) -> bool:
         """Below checkpoint level 3 a running request publishes a state only at
-        its branching point or, on a PD prefill worker, once its prompt is complete.
+        its branching point or, for PD prefill and HISTORY, once its prompt is complete.
         A sliding-window tree keeps every chunk: prefill frees window rows only
         behind a checkpoint the tree takes. A streaming turn that publishes its
         KV keeps every checkpoint: its finish inserts nothing."""
+        if self.prompt_only and checkpoint_len > len(req.origin_input_ids):
+            return True
         if (
             self.checkpoints_level >= 3
             or self.cache.is_swa_enabled
@@ -1009,7 +1013,7 @@ class MambaComponent(TreeComponent):
             return False
         completed_len = req.extend_end if req.bidir_prefix_len >= 0 else token_ids_len
         return not (
-            get_disagg().disaggregation_mode == "prefill"
+            (self.prompt_only or get_disagg().disaggregation_mode == "prefill")
             and completed_len >= len(req.origin_input_ids)
         )
 
@@ -1084,6 +1088,10 @@ class MambaComponent(TreeComponent):
                 if checkpoint is None:
                     return 0
                 cache_len, keep_idx = checkpoint
+            # Check the selected boundary before donating a slot or quantizing it.
+            if self.prompt_only and cache_len > len(req.origin_input_ids):
+                return 0
+            if self.cache.enable_mamba_extra_buffer:
                 if not self._mamba_host_only_checkpoint():
                     insert_params.mamba_keep_idx = keep_idx
                 active_value = (

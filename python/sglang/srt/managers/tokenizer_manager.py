@@ -3705,7 +3705,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 return_exceptions=True,
             )
 
-    def abort_request(self, rid: str = "", abort_all: bool = False):
+    def abort_request(
+        self, rid: str = "", abort_all: bool = False, *, exact_match: bool = False
+    ):
         # Empty rid would startswith-match every request on the scheduler.
         if not abort_all and not rid:
             logger.warning("Ignore abort_request with empty rid and abort_all=False")
@@ -3716,6 +3718,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if state.abort_sent:
                     return
                 state.abort_sent = True
+            elif exact_match:
+                # The superseded turn has already finished. Do not queue an abort.
+                return
             elif get_serving().tokenizer_worker_num == 1:
                 # Not registered yet: the request may still be in the HTTP backlog.
                 self.pending_aborts.record(rid)
@@ -3724,6 +3729,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             rid=rid,
             abort_all=abort_all,
             from_non_owner=not abort_all and state is None,
+            exact_match=exact_match,
         )
         try:
             self._dispatch_to_scheduler(req)

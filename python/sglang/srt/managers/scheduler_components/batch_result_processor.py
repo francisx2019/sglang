@@ -1057,12 +1057,11 @@ class SchedulerBatchResultProcessor:
             # Commit the full accepted run (drafts + bonus).
             req.kv.commit_decode(len(output_ids[i]))
             if not result.output_emitted:
-                cap_len = None if cap_lens is None else cap_lens[i]
                 _record_spec_verify(
                     req,
                     result.num_correct_drafts_per_req_cpu[i],
                     None if block_accept_lens is None else block_accept_lens[i],
-                    cap_len,
+                    None if cap_lens is None else cap_lens[i],
                 )
 
     def _accept_grammar_tokens(
